@@ -1,0 +1,197 @@
+# Parallels Desktop edition of the CKA lab.
+# Usage from macOS in this directory:
+#   vagrant plugin install vagrant-parallels
+#   VAGRANT_VAGRANTFILE=Vagrantfile.parallels vagrant up --provider=parallels
+#   VAGRANT_VAGRANTFILE=Vagrantfile.parallels vagrant ssh control1
+#
+# Apple Silicon uses an ARM64 Ubuntu box by default. Override CKA_BOX with a
+# compatible Ubuntu 22.04 Parallels box if you have an Intel Mac or a different
+# box image. Each VM gets Parallels Shared Networking for outbound access and
+# a Vagrant-managed private network with the stable 192.168.50.x lab addresses.
+
+require "rbconfig"
+
+Vagrant.configure("2") do |config|
+  host_cpu = RbConfig::CONFIG["host_cpu"].to_s.downcase
+  default_box = host_cpu.match?(/arm64|aarch64/) ? "bento/ubuntu-22.04-arm64" : "bento/ubuntu-22.04"
+  config.vm.box = ENV.fetch("CKA_BOX", default_box)
+  config.vm.box_check_update = false
+
+  # --- Kubernetes version (override for the Module 2 upgrade lab) -----------
+  # Example on macOS:
+  #   export CKA_K8S_MINOR=1.34
+  #   export CKA_K8S_PKG_VERSION=1.34.6-1.1
+  K8S_MINOR       = ENV.fetch("CKA_K8S_MINOR", "1.35")
+  K8S_PKG_VERSION = ENV.fetch("CKA_K8S_PKG_VERSION", "1.35.0-1.1")
+
+  # --- Node definitions: hostname => static private-network IP ---
+  NODES = {
+    "control1" => "192.168.50.10",
+    "worker1"  => "192.168.50.11",
+    "worker2"  => "192.168.50.12",
+  }
+
+  NODES.each do |name, ip|
+    config.vm.define name do |node|
+      node.vm.hostname = name
+
+      # Parallels Shared Networking is the default NIC and supplies internet
+      # access for apt and image pulls. This private NIC carries stable node IPs.
+      node.vm.network "private_network", ip: ip
+
+      node.vm.provider "parallels" do |prl|
+        prl.memory = 2048
+        prl.cpus = 2
+        prl.name = name
+      end
+
+      # --- /etc/hosts so nodes can resolve each other over the lab network ---
+      node.vm.provision "shell", name: "hosts-file", inline: <<-HOSTS
+        set -euo pipefail
+        echo "[+] Writing /etc/hosts entries..."
+        sed -i '/# CKA-LAB/d' /etc/hosts
+        echo "192.168.50.10 control1  # CKA-LAB" >> /etc/hosts
+        echo "192.168.50.11 worker1   # CKA-LAB" >> /etc/hosts
+        echo "192.168.50.12 worker2   # CKA-LAB" >> /etc/hosts
+        echo "[OK] /etc/hosts updated"
+      HOSTS
+
+      # --- Main CKA prereq provisioner ---
+      node.vm.provision "shell", name: "cka-prereqs",
+        env: { "K8S_MINOR" => K8S_MINOR, "K8S_PKG_VERSION" => K8S_PKG_VERSION },
+        inline: <<-'SHELL'
+        #!/usr/bin/env bash
+        # CKA Lab — Pre-cluster provisioning; stops before kubeadm init.
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+
+        LOG="/var/log/cka-provision.log"
+        STEP=""
+        log()  { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
+        fail() { log "FATAL: Step '$STEP' failed (exit $?). Check $LOG"; exit 1; }
+        trap fail ERR
+        run_step() { STEP="$1"; log ">>> $STEP"; }
+
+        retry() {
+          local max=6 attempt=1 delay=5
+          while true; do
+            if "$@"; then return 0; fi
+            if [ "$attempt" -ge "$max" ]; then
+              log "    ERROR: '$*' failed after $max attempts"
+              return 1
+            fi
+            log "    attempt $attempt/$max failed: '$*' — waiting ${delay}s"
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
+        }
+
+        APT_OPTS="-o DPkg::Lock::Timeout=120"
+        apt_update()  { apt-get $APT_OPTS update >> "$LOG" 2>&1; }
+        apt_install() { apt-get $APT_OPTS install -y "$@" >> "$LOG" 2>&1; }
+
+        run_step "Disable swap"
+        swapoff -a
+        sed -i.bak -E '/[[:space:]]swap[[:space:]]/ s/^([^#])/#\1/' /etc/fstab
+        log "    swap disabled and fstab updated"
+
+        run_step "Load kernel modules"
+        cat <<EOF | tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+        modprobe overlay
+        modprobe br_netfilter
+
+        run_step "Configure sysctl for bridged traffic"
+        cat <<EOF | tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+        sysctl --system >> "$LOG" 2>&1
+
+        run_step "Install containerd and prerequisites"
+        retry apt_update
+        retry apt_install containerd apt-transport-https ca-certificates curl gnupg
+
+        run_step "Configure containerd with systemd cgroup driver"
+        mkdir -p /etc/containerd
+        containerd config default | tee /etc/containerd/config.toml >> "$LOG"
+        sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+        if ! grep -q 'SystemdCgroup = true' /etc/containerd/config.toml; then
+          log "FATAL: SystemdCgroup not set — containerd config format may have changed"
+          exit 1
+        fi
+        systemctl restart containerd
+        systemctl enable containerd
+
+        run_step "Configure crictl"
+        cat <<EOF | tee /etc/crictl.yaml
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+timeout: 10
+EOF
+
+        run_step "Add Kubernetes v${K8S_MINOR} apt repo"
+        mkdir -p /etc/apt/keyrings
+        fetch_k8s_key() {
+          curl --retry 3 --retry-delay 3 --retry-connrefused -fsSL \
+            "https://pkgs.k8s.io/core:/stable:/v${K8S_MINOR}/deb/Release.key" \
+            | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+        }
+        retry fetch_k8s_key
+        if [ ! -s /etc/apt/keyrings/kubernetes-apt-keyring.gpg ]; then
+          log "FATAL: K8s GPG keyring is empty — check DNS/VPN/internet"
+          exit 1
+        fi
+        echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v${K8S_MINOR}/deb/ /" \
+          | tee /etc/apt/sources.list.d/kubernetes.list
+
+        run_step "Install kubelet, kubeadm, kubectl (pinned) + crictl"
+        K8S_PKG_VERSION="${K8S_PKG_VERSION:-1.35.0-1.1}"
+        retry apt_update
+        retry apt_install kubelet="$K8S_PKG_VERSION" kubeadm="$K8S_PKG_VERSION" kubectl="$K8S_PKG_VERSION"
+        retry apt_install cri-tools
+        apt-mark hold kubelet kubeadm kubectl
+        systemctl enable kubelet
+        log "    installed $K8S_PKG_VERSION (+ crictl) and held k8s packages"
+
+        run_step "Configure bash aliases and completion"
+        if ! grep -q 'alias k=kubectl' /home/vagrant/.bashrc 2>/dev/null; then
+          cat <<'BASHRC' >> /home/vagrant/.bashrc
+alias k=kubectl
+source <(kubectl completion bash)
+complete -o default -F __start_kubectl k
+BASHRC
+        fi
+
+        run_step "Verify all components"
+        FAIL=0
+        for cmd in kubeadm kubelet kubectl containerd crictl; do
+          if command -v "$cmd" &>/dev/null; then log "    $cmd OK"; else log "    MISSING: $cmd"; FAIL=1; fi
+        done
+        if [ "$FAIL" -eq 1 ]; then log "FATAL: One or more components missing"; exit 1; fi
+
+        NODE=$(hostname)
+        IP=$(getent ahostsv4 "$NODE" | awk 'NR == 1 {print $1}')
+        log "NODE READY: $NODE ($IP) — Vagrant: vagrant ssh $NODE — Log: $LOG"
+        SHELL
+    end
+  end
+
+  # Print a macOS-friendly connection summary after all VMs are up.
+  config.trigger.after :up do |trigger|
+    trigger.info = "CKA Lab — Parallels connection summary"
+    trigger.ruby do |_env, _machine|
+      puts "\nCKA LAB — PARALLELS CONNECTION GUIDE"
+      puts "  control1  192.168.50.10  vagrant ssh control1"
+      puts "  worker1   192.168.50.11  vagrant ssh worker1"
+      puts "  worker2   192.168.50.12  vagrant ssh worker2"
+      puts "\n  SSH directly: ssh vagrant@192.168.50.10"
+      puts "  Run commands with: VAGRANT_VAGRANTFILE=Vagrantfile.parallels vagrant <command>"
+      puts "  See README.md for credentials and lab workflow.\n"
+    end
+  end
+end
